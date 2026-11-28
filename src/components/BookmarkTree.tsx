@@ -30,8 +30,10 @@ import { GitHubService } from '../lib/github';
 import { updateBookmarkInMarkdown, deleteFromMarkdown, parseMarkdown, insertDirectoryToMarkdown, renameDirectoryInMarkdown, deleteDirectoryFromMarkdown, insertLinkToMarkdown, moveItemInMarkdown, moveItemToFolderInMarkdown } from '../lib/markdown';
 import { toast } from '../store/useToast';
 import { MoveToFolderModal } from './MoveToFolderModal';
+import { planBatchMove, type BookmarkLocation, type FolderLocation } from '../lib/batchMove';
 
 interface SearchResult {
+  id: string;
   title: string;
   url: string;
   filename: string;
@@ -39,7 +41,9 @@ interface SearchResult {
   path: string[];
 }
 
-const TreeNode: React.FC<{ item: Bookmark | Directory; depth: number; filename: string; fileIndex: number }> = ({ item, depth, filename, fileIndex }) => {
+type MultiSelect = { selectedIds: ReadonlySet<string>; toggle: (id: string) => void; busy: boolean };
+
+const TreeNode: React.FC<{ item: Bookmark | Directory; depth: number; filename: string; fileIndex: number; multiSelect?: MultiSelect }> = ({ item, depth, filename, fileIndex, multiSelect }) => {
   const { t } = useTranslation();
   const { selectedUrl, setSelectedUrl, config, files, setFiles, expandedIds, toggleExpandedId } = useStore();
   const itemRef = useRef<HTMLDivElement>(null);
@@ -61,7 +65,8 @@ const TreeNode: React.FC<{ item: Bookmark | Directory; depth: number; filename: 
     if (isDir) {
       toggleExpandedId(item.id);
     } else {
-      setSelectedUrl(item.url);
+      if (multiSelect) multiSelect.toggle(item.id);
+      else setSelectedUrl(item.url);
     }
   };
 
@@ -339,12 +344,14 @@ const TreeNode: React.FC<{ item: Bookmark | Directory; depth: number; filename: 
             </>
           ) : (
             <>
-              <LinkIcon className="w-3.5 h-3.5 shrink-0 opacity-50" />
+              {multiSelect ? (
+                <input type="checkbox" aria-label={item.title} checked={multiSelect.selectedIds.has(item.id)} disabled={multiSelect.busy} onClick={event => event.stopPropagation()} onChange={() => multiSelect.toggle(item.id)} className="shrink-0 accent-primary" />
+              ) : <LinkIcon className="w-3.5 h-3.5 shrink-0 opacity-50" />}
               <span className="truncate">{item.title}</span>
             </>
           )}
         </div>
-        {(isHovered || isSelected) && (
+        {!multiSelect && (isHovered || isSelected) && (
           <div className="flex items-center gap-1 shrink-0">
             {isDir && (
               <>
@@ -369,7 +376,7 @@ const TreeNode: React.FC<{ item: Bookmark | Directory; depth: number; filename: 
         {isDir && isOpen && (
           <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.2 }} className="overflow-hidden">
             {item.children.map((child) => (
-              <TreeNode key={child.id} item={child} depth={depth + 1} filename={filename} fileIndex={fileIndex} />
+              <TreeNode key={child.id} item={child} depth={depth + 1} filename={filename} fileIndex={fileIndex} multiSelect={multiSelect} />
             ))}
           </motion.div>
         )}
@@ -389,6 +396,68 @@ export const BookmarkTree: React.FC = () => {
   const { t } = useTranslation();
   const { files, activeFileIndex, setActiveFileIndex, isLoading, selectedUrl, setSelectedUrl, config, setFiles, setMobileActivePane, searchQuery, setSearchQuery, expandParents } = useStore();
   const activeFile = useMemo(() => files[activeFileIndex], [files, activeFileIndex]);
+  const [batchMode, setBatchMode] = useState(false);
+  const [selected, setSelected] = useState<BookmarkLocation[]>([]);
+  const [batchTargetOpen, setBatchTargetOpen] = useState(false);
+  const [moving, setMoving] = useState(false);
+  const selectedIds = useMemo(() => new Set(selected.map(item => item.id)), [selected]);
+  const toggleBookmark = (path: string, id: string) => {
+    if (moving) return;
+    setSelected(items => items.some(item => item.id === id && item.path === path)
+      ? items.filter(item => item.id !== id || item.path !== path)
+      : [...items, { path, id }]);
+  };
+  const exitBatchMode = () => {
+    setBatchMode(false);
+    setSelected([]);
+    setBatchTargetOpen(false);
+  };
+
+  const moveSelected = async (target: FolderLocation) => {
+    if (!config || moving || !selected.length) return;
+    setMoving(true);
+    setBatchTargetOpen(false);
+    let completed = 0;
+    const updated = new Map<string, (typeof files)[number]>();
+    try {
+      const plan = planBatchMove(useStore.getState().files, selected, target);
+      if (!plan.count) {
+        toast.warning(t('bookmark.batchNoChange'));
+        return;
+      }
+      const github = new GitHubService(config);
+      const { pendingChanges } = useStore.getState();
+      if (plan.changes.some(({ file }) => pendingChanges.some(change => change.path === file.path))) {
+        throw new Error(t('bookmark.batchPendingSync'));
+      }
+      const checked = await Promise.all(plan.changes.map(async ({ file, content }) => {
+        const current = await github.getFileRawContent(file.path);
+        if (current.content !== file.content) throw new Error(t('bookmark.batchStale'));
+        return { file: { ...file, sha: current.sha }, content };
+      }));
+      // The planner puts the destination first. Keep originals if the destination write fails.
+      for (const { file, content } of checked) {
+        const sha = await github.updateFile(file, content, false, false);
+        updated.set(file.path, { ...file, content, sha, tree: parseMarkdown(content) });
+        completed++;
+      }
+      exitBatchMode();
+      toast.success(t('bookmark.batchMoved', { count: plan.count }));
+    } catch (error) {
+      if (completed) {
+        exitBatchMode();
+        toast.warning(t('bookmark.batchPartial'), error instanceof Error ? error.message : undefined);
+      } else {
+        toast.error(t('bookmark.batchFailed'), error instanceof Error ? error.message : undefined);
+      }
+    } finally {
+      if (updated.size) {
+        const state = useStore.getState();
+        state.setFiles(state.files.map(file => updated.get(file.path) ?? file));
+      }
+      setMoving(false);
+    }
+  };
 
   const handleAddRootDir = async () => {
     if (!config || !activeFile) return;
@@ -468,7 +537,7 @@ export const BookmarkTree: React.FC = () => {
           if ('children' in item) { traverse(item.children, [...currentPath, item.title]); }
           else {
             if (item.title.toLowerCase().includes(query) || item.url.toLowerCase().includes(query)) {
-              results.push({ title: item.title, url: item.url, filename: file.filename, fileIndex: fIndex, path: currentPath });
+              results.push({ id: item.id, title: item.title, url: item.url, filename: file.filename, fileIndex: fIndex, path: currentPath });
             }
           }
         });
@@ -495,14 +564,34 @@ export const BookmarkTree: React.FC = () => {
           {searchQuery && <button onClick={() => setSearchQuery('')} className="absolute right-2 top-2 text-muted-foreground hover:text-foreground"><X className="w-3.5 h-3.5" /></button>}
         </div>
       </div>
+      {config && (batchMode || activeFile) && (
+        <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b text-xs">
+          {batchMode ? (
+            <>
+              <span aria-live="polite" className="mr-auto text-muted-foreground">{t('bookmark.batchSelected', { count: selected.length })}</span>
+              <button type="button" disabled={!selected.length || moving} onClick={() => setBatchTargetOpen(true)} className="rounded bg-primary px-2 py-1 text-primary-foreground disabled:opacity-50">
+                {moving ? t('bookmark.batchMoving') : t('bookmark.batchMove')}
+              </button>
+              <button type="button" disabled={moving} onClick={exitBatchMode} className="rounded border px-2 py-1 disabled:opacity-50">{t('common.cancel')}</button>
+            </>
+          ) : (
+            <button type="button" onClick={() => setBatchMode(true)} className="flex items-center gap-1 rounded border px-2 py-1 hover:bg-muted">
+              <Move className="size-3.5" />{t('bookmark.batchSelect')}
+            </button>
+          )}
+        </div>
+      )}
       <div className="flex-1 overflow-y-auto">
         {searchQuery ? (
           <div className="p-2 space-y-1">
             <div className="px-2 py-1 text-[10px] font-bold text-muted-foreground uppercase tracking-wider">{t('bookmark.searchResults', { count: searchResults.length })}</div>
             {searchResults.length === 0 ? ( <div className="p-4 text-xs text-muted-foreground italic text-center">{t('bookmark.noMatchingBookmarks')}</div> ) : (
               searchResults.map((result, idx) => (
-                <div key={`${result.url}-${idx}`} onClick={() => { setActiveFileIndex(result.fileIndex); setSelectedUrl(result.url); expandParents(result.fileIndex, result.url); }} className={clsx("p-2 rounded-md cursor-pointer transition-colors border border-transparent", selectedUrl === result.url ? "bg-accent text-accent-foreground border-border" : "hover:bg-muted/50 text-muted-foreground hover:text-foreground")}>
-                  <div className="text-sm font-medium text-foreground truncate mb-1">{result.title}</div>
+                <div key={`${result.url}-${idx}`} onClick={() => { if (batchMode) { toggleBookmark(files[result.fileIndex].path, result.id); return; } setActiveFileIndex(result.fileIndex); setSelectedUrl(result.url); expandParents(result.fileIndex, result.url); }} className={clsx("p-2 rounded-md cursor-pointer transition-colors border border-transparent", selectedUrl === result.url ? "bg-accent text-accent-foreground border-border" : "hover:bg-muted/50 text-muted-foreground hover:text-foreground")}>
+                  <div className="flex items-center gap-2 text-sm font-medium text-foreground mb-1">
+                    {batchMode && <input type="checkbox" aria-label={result.title} checked={selectedIds.has(result.id)} disabled={moving} onClick={event => event.stopPropagation()} onChange={() => toggleBookmark(files[result.fileIndex].path, result.id)} className="shrink-0 accent-primary" />}
+                    <span className="truncate">{result.title}</span>
+                  </div>
                   <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10px] opacity-70">
                     <div className="flex items-center gap-1 bg-muted px-1.5 py-0.5 rounded border"><FileText className="w-2.5 h-2.5" />{result.filename.replace(/^\d+-/, '').replace('.md', '')}</div>
                     {result.path.length > 0 && ( <div className="flex items-center gap-1"><BreadcrumbSeparator className="w-2.5 h-2.5" /><div className="flex items-center gap-1">{result.path.join(' > ')}</div></div> )}
@@ -515,20 +604,21 @@ export const BookmarkTree: React.FC = () => {
           <>
             <div className="p-3 border-b bg-muted/20 flex items-center justify-between">
               <h2 className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-2"><Hash className="w-3.5 h-3.5" />{activeFile?.filename.replace(/^\d+-/, '').replace('.md', '') || t('bookmark.noFileSelected')}</h2>
-      <div className="flex items-center gap-1">
+      {!batchMode && <div className="flex items-center gap-1">
         <button onClick={handleAddRootBookmark} className="p-1.5 hover:bg-background rounded-lg text-muted-foreground hover:text-primary transition-colors" title={t('bookmark.newRootBookmark')}><Plus className="w-4 h-4" /></button>
         <button onClick={handleAddRootDir} className="p-1.5 hover:bg-background rounded-lg text-muted-foreground hover:text-primary transition-colors" title={t('bookmark.newRootFolder')}><FolderPlus className="w-4 h-4" /></button>
         <button onClick={handleRefreshCurrent} className="p-1.5 hover:bg-background rounded-lg text-muted-foreground hover:text-primary transition-colors" title={t('bookmark.refreshCurrentFile')}><RefreshCw className="w-4 h-4" /></button>
-      </div>
+      </div>}
             </div>
             <div className="p-2">
               {!activeFile ? ( <div className="p-4 text-xs text-muted-foreground italic text-center mt-10">{t('bookmark.pleaseSelectFile')}</div> ) : activeFile.tree.length === 0 ? ( <div className="p-4 text-xs text-muted-foreground italic text-center">{t('bookmark.fileEmpty')}</div> ) : (
-                activeFile.tree.map((item) => ( <TreeNode key={item.id} item={item} depth={0} filename={activeFile.filename} fileIndex={activeFileIndex} /> ))
+                activeFile.tree.map((item) => ( <TreeNode key={item.id} item={item} depth={0} filename={activeFile.filename} fileIndex={activeFileIndex} multiSelect={batchMode ? { selectedIds, toggle: id => toggleBookmark(activeFile.path, id), busy: moving } : undefined} /> ))
               )}
             </div>
           </>
         )}
       </div>
+      <MoveToFolderModal isOpen={batchTargetOpen} onClose={() => setBatchTargetOpen(false)} onSelect={moveSelected} batchSelection={selected} />
     </div>
   );
 };

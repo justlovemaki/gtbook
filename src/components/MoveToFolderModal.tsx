@@ -3,19 +3,24 @@ import { useTranslation } from 'react-i18next';
 import { X, Search, Folder, FileText, ChevronRight, Hash, ChevronDown } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import type { Bookmark, Directory } from '../lib/types';
+import type { BookmarkLocation } from '../lib/batchMove';
+
+type FolderTarget = { filename: string; path: string; fileIndex: number; title: string; folderId: string | null };
+type FolderOption = FolderTarget & { children: (Bookmark | Directory)[]; label: string };
 
 interface MoveToFolderModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSelect: (target: { filename: string; path: string; fileIndex: number; title: string; insertBefore?: { title: string; url: string | 'dir' } }) => void;
-  itemTitle: string;
+  onSelect: (target: FolderTarget & { insertBeforeId?: string; insertBefore?: { title: string; url: string | 'dir' } }) => void;
+  itemTitle?: string;
+  batchSelection?: readonly BookmarkLocation[];
 }
 
-export const MoveToFolderModal: React.FC<MoveToFolderModalProps> = ({ isOpen, onClose, onSelect, itemTitle }) => {
+export const MoveToFolderModal: React.FC<MoveToFolderModalProps> = ({ isOpen, onClose, onSelect, itemTitle, batchSelection }) => {
   const { t } = useTranslation();
   const { files } = useStore();
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedFolder, setSelectedFolder] = useState<{ filename: string; path: string; fileIndex: number; title: string; children: (Bookmark | Directory)[] } | null>(null);
+  const [selectedFolder, setSelectedFolder] = useState<FolderOption | null>(null);
 
   // Reset state when modal opens/closes
   React.useEffect(() => {
@@ -26,19 +31,20 @@ export const MoveToFolderModal: React.FC<MoveToFolderModalProps> = ({ isOpen, on
   }, [isOpen]);
 
   const allFolders = useMemo(() => {
-    const folders: { filename: string; path: string; fileIndex: number; title: string; children: (Bookmark | Directory)[] }[] = [];
+    const folders: FolderOption[] = [];
     files.forEach((f, fIdx) => {
-      const traverse = (items: (Bookmark | Directory)[]) => {
+      const traverse = (items: (Bookmark | Directory)[], parents: string[] = []) => {
         items.forEach(it => {
           if ('children' in it) {
             if (it.title !== itemTitle) {
-              folders.push({ filename: f.filename, path: f.path, fileIndex: fIdx, title: it.title, children: it.children });
-              traverse(it.children);
+              const ancestry = [...parents, it.title];
+              folders.push({ filename: f.filename, path: f.path, fileIndex: fIdx, title: it.title, label: ancestry.join(' > '), folderId: it.id, children: it.children });
+              traverse(it.children, ancestry);
             }
           }
         });
       };
-      folders.push({ filename: f.filename, path: f.path, fileIndex: fIdx, title: 'root', children: f.tree });
+      folders.push({ filename: f.filename, path: f.path, fileIndex: fIdx, title: 'root', label: 'root', folderId: null, children: f.tree });
       traverse(f.tree);
     });
     return folders;
@@ -48,12 +54,14 @@ export const MoveToFolderModal: React.FC<MoveToFolderModalProps> = ({ isOpen, on
     if (!searchQuery.trim()) return allFolders;
     const query = searchQuery.toLowerCase();
     return allFolders.filter(f => 
-      f.title.toLowerCase().includes(query) || 
+      f.label.toLowerCase().includes(query) ||
       f.filename.toLowerCase().includes(query)
     );
   }, [allFolders, searchQuery]);
 
   if (!isOpen) return null;
+  const excluded = new Set(batchSelection?.filter(item => item.path === selectedFolder?.path).map(item => item.id));
+  const anchors = selectedFolder?.children.filter(child => !excluded.has(child.id)) ?? [];
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-background/80 backdrop-blur-sm p-4 animate-in fade-in duration-200">
@@ -61,7 +69,7 @@ export const MoveToFolderModal: React.FC<MoveToFolderModalProps> = ({ isOpen, on
         <div className="flex items-center justify-between p-4 border-b">
           <h2 className="font-bold flex items-center gap-2">
             <ChevronRight className="w-4 h-4 text-primary" />
-            {selectedFolder ? `${t('bookmark.moveToFolder')}: ${selectedFolder.title === 'root' ? t('nav.root') : selectedFolder.title}` : t('bookmark.selectTargetFolder')}
+            {selectedFolder ? `${t('bookmark.moveToFolder')}: ${selectedFolder.folderId === null ? t('nav.root') : selectedFolder.label}` : t('bookmark.selectTargetFolder')}
           </h2>
           <button onClick={onClose} className="text-muted-foreground hover:text-foreground transition-colors p-1 hover:bg-muted rounded">
             <X className="w-4 h-4" />
@@ -102,7 +110,7 @@ export const MoveToFolderModal: React.FC<MoveToFolderModalProps> = ({ isOpen, on
                           <Folder className="w-4 h-4" />
                         </div>
                         <div className="flex flex-col min-w-0">
-                          <span className="text-sm font-bold truncate">{folder.title === 'root' ? t('nav.root') : folder.title}</span>
+                          <span className="text-sm font-bold truncate">{folder.folderId === null ? t('nav.root') : folder.label}</span>
                           <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground opacity-60 font-black uppercase tracking-widest mt-0.5">
                             <FileText className="w-3 h-3" />
                             <span className="truncate">{folder.filename}</span>
@@ -136,7 +144,7 @@ export const MoveToFolderModal: React.FC<MoveToFolderModalProps> = ({ isOpen, on
                 {t('bookmark.insertAtEnd')}
               </button>
 
-              {selectedFolder.children.length > 0 && (
+              {anchors.length > 0 && (
                 <div className="relative py-4">
                   <div className="absolute inset-0 flex items-center" aria-hidden="true">
                     <div className="w-full border-t border-border"></div>
@@ -148,10 +156,10 @@ export const MoveToFolderModal: React.FC<MoveToFolderModalProps> = ({ isOpen, on
               )}
 
               <div className="space-y-1">
-                {selectedFolder.children.map((child) => (
+                {anchors.map((child) => (
                   <button
                     key={child.id}
-                    onClick={() => onSelect({ ...selectedFolder, insertBefore: { title: child.title, url: 'children' in child ? 'dir' : child.url } })}
+                    onClick={() => onSelect({ ...selectedFolder, insertBeforeId: child.id, insertBefore: { title: child.title, url: 'children' in child ? 'dir' : child.url } })}
                     className="w-full flex items-center gap-3 p-2 rounded hover:bg-muted transition-colors text-left"
                   >
                     <div className="shrink-0">
@@ -166,7 +174,7 @@ export const MoveToFolderModal: React.FC<MoveToFolderModalProps> = ({ isOpen, on
         )}
 
         <div className="p-3 bg-muted/10 border-t text-[10px] text-center text-muted-foreground font-medium">
-          {t('bookmark.movingItem', { name: itemTitle })}
+          {batchSelection ? t('bookmark.batchSelected', { count: batchSelection.length }) : t('bookmark.movingItem', { name: itemTitle })}
         </div>
       </div>
     </div>

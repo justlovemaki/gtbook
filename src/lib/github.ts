@@ -58,7 +58,7 @@ export class GitHubService {
     return Promise.all(mdFiles.map(async (file: any) => {
       const fileData = await this.request(`/repos/${this.config.owner}/${this.config.repo}/contents/${file.path}`, {}, forceRefresh);
 
-      if (fileData.content) {
+      if (typeof fileData.content === 'string') {
         // 使用更现代且支持 UTF-8 的解码方式
         const content = new TextDecoder().decode(
           Uint8Array.from(atob(fileData.content.replace(/\n/g, '')), c => c.charCodeAt(0))
@@ -79,7 +79,7 @@ export class GitHubService {
   async getFileRawContent(path: string): Promise<{ content: string, sha: string }> {
     // Writing/Updating always needs the absolute latest, so we use forceRefresh here
     const fileData = await this.request(`/repos/${this.config.owner}/${this.config.repo}/contents/${path}`, {}, true);
-    if (!fileData.content) throw new Error("No content found");
+    if (typeof fileData.content !== 'string') throw new Error("No content found");
     
     const content = new TextDecoder().decode(
       Uint8Array.from(atob(fileData.content.replace(/\n/g, '')), c => c.charCodeAt(0))
@@ -91,7 +91,7 @@ export class GitHubService {
     };
   }
 
-  async updateFile(file: FavoriteFile, newContent: string, force: boolean = false): Promise<string> {
+  async updateFile(file: FavoriteFile, newContent: string, force: boolean = false, retryConflict = true): Promise<string> {
     const path = `/repos/${this.config.owner}/${this.config.repo}/contents/${file.path}`;
     
     // 使用更现代且支持 UTF-8 的编码方式
@@ -118,7 +118,7 @@ export class GitHubService {
       // If it's a conflict (409) or we are forcing, try to get the latest SHA and retry
       const isConflict = err.message.toLowerCase().includes('conflict') || err.message.includes('409') || err.message.includes('sha');
       
-      if (isConflict || force) {
+      if (retryConflict && (isConflict || force)) {
         // Fetch absolute latest from server to resolve the conflict
         const latest = await this.getFileRawContent(file.path);
         const data = await tryUpdate(latest.sha);
@@ -130,7 +130,7 @@ export class GitHubService {
 
   async fetchFileByPath(path: string): Promise<FavoriteFile> {
     const fileData = await this.request(`/repos/${this.config.owner}/${this.config.repo}/contents/${path}`, {}, true);
-    if (!fileData.content) throw new Error("No content found");
+    if (typeof fileData.content !== 'string') throw new Error("No content found");
     
     const content = new TextDecoder().decode(
       Uint8Array.from(atob(fileData.content.replace(/\n/g, '')), c => c.charCodeAt(0))

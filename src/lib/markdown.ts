@@ -44,6 +44,34 @@ export function parseMarkdown(text: string): (Bookmark | Directory)[] {
   return root;
 }
 
+function findDirectory(lines: string[], path: string, allowLeaf = true): number {
+  const parents: { title: string; level: number }[] = [];
+  let leafIndex = -1;
+  for (const [index, line] of lines.entries()) {
+    const match = line.match(/^((?:\s*\*+\s*)+)\[(.*?)\]\(dir\)/);
+    if (!match) continue;
+    const level = (match[1].match(/\*/g) || []).length;
+    while (parents.length && parents[parents.length - 1].level >= level) parents.pop();
+    parents.push({ title: match[2], level });
+    if (parents.map(parent => parent.title).join(' > ') === path) return index;
+    if (allowLeaf && leafIndex === -1 && !path.includes(' > ') && match[2] === path) leafIndex = index;
+  }
+  return leafIndex;
+}
+
+export function ensureDirectoryPath(content: string, path: string): string {
+  if (path === 'root' || findDirectory(content.split('\n'), path) !== -1) return content;
+  let parent = 'root';
+  for (const title of path.split(' > ')) {
+    const current = parent === 'root' ? title : `${parent} > ${title}`;
+    if (findDirectory(content.split('\n'), current, false) === -1) {
+      content = insertDirectoryToMarkdown(content, parent, title);
+    }
+    parent = current;
+  }
+  return content;
+}
+
 export function insertLinkToMarkdown(
   content: string,
   targetDir: string,
@@ -52,8 +80,6 @@ export function insertLinkToMarkdown(
   reason?: string
 ): string {
   const lines = content.split('\n');
-  let insertIndex = -1;
-  let targetLevel = 0;
 
   const bookmarkLine = reason ? `[${title}](${url}): ${reason}` : `[${title}](${url})`;
 
@@ -62,22 +88,14 @@ export function insertLinkToMarkdown(
     return content + suffix + `* ${bookmarkLine}`;
   }
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const match = line.match(/^((?:\s*\*+\s*)+)\[(.*?)\]\(dir\)/);
-    if (match && match[2] === targetDir) {
-      insertIndex = i + 1;
-      targetLevel = (match[1].match(/\*/g) || []).length;
-      break;
-    }
-  }
-
-  if (insertIndex === -1) {
+  const dirIndex = findDirectory(lines, targetDir);
+  if (dirIndex === -1) {
     const suffix = content.endsWith('\n') ? '' : '\n';
-    return content + suffix + `* [${title}](${url})`;
+    return content + suffix + `* ${bookmarkLine}`;
   }
 
-  let i = insertIndex;
+  const targetLevel = (lines[dirIndex].match(/^(?:\s*\*)+/)?.[0].match(/\*/g) || []).length;
+  let i = dirIndex + 1;
   while (i < lines.length) {
     const line = lines[i];
     const match = line.match(/^((?:\s*\*+\s*)+)\[/);
@@ -145,30 +163,20 @@ export function insertDirectoryToMarkdown(
   title: string
 ): string {
   const lines = content.split('\n');
-  let insertIndex = -1;
-  let targetLevel = 0;
 
   if (targetParentDir === 'root') {
     const suffix = content.endsWith('\n') ? '' : '\n';
     return content + suffix + `* [${title}](dir)`;
   }
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const match = line.match(/^((?:\s*\*+\s*)+)\[(.*?)\]\(dir\)/);
-    if (match && match[2] === targetParentDir) {
-      insertIndex = i + 1;
-      targetLevel = (match[1].match(/\*/g) || []).length;
-      break;
-    }
-  }
-
-  if (insertIndex === -1) {
+  const dirIndex = findDirectory(lines, targetParentDir);
+  if (dirIndex === -1) {
     const suffix = content.endsWith('\n') ? '' : '\n';
     return content + suffix + `* [${title}](dir)`;
   }
 
-  let i = insertIndex;
+  const targetLevel = (lines[dirIndex].match(/^(?:\s*\*)+/)?.[0].match(/\*/g) || []).length;
+  let i = dirIndex + 1;
   while (i < lines.length) {
     const line = lines[i];
     const match = line.match(/^((?:\s*\*+\s*)+)\[/);

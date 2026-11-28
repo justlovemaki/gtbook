@@ -6,8 +6,9 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { clsx } from 'clsx';
 import { GitHubService } from '../lib/github';
 import { toast } from '../store/useToast';
-import { insertLinkToMarkdown, parseMarkdown, compareLinks, extractLinkInfos, type LinkInfo, type ComparisonResult } from '../lib/markdown';
+import { ensureDirectoryPath, insertLinkToMarkdown, parseMarkdown, compareLinks, extractLinkInfos, type LinkInfo, type ComparisonResult } from '../lib/markdown';
 import { safeParseJSON } from '../lib/ai';
+import { getBookmarkUrl, parseBookmarkList, parseBookmarkSuggestions, type BatchBookmarkSuggestion } from '../lib/bookmarkSuggestions';
 import type { FavoriteFile, Bookmark, Directory } from '../lib/types';
 
 type AssistantMode = 'organize' | 'search' | 'compare';
@@ -19,8 +20,9 @@ export const AIAssistant: React.FC = () => {
   const [query, setQuery] = useState('');
   const [mode, setMode] = useState<AssistantMode>('organize');
   const [status, setStatus] = useState<'idle' | 'analyzing' | 'confirming' | 'success' | 'error'>('idle');
-  const [suggestion, setSuggestion] = useState<{ file: string; dir: string; title: string; reason: string } | null>(null);
-  const [batchSuggestions, setBatchSuggestions] = useState<{ file: string; dir: string; title: string; reason: string; url?: string }[] | null>(null);
+  const [suggestion, setSuggestion] = useState<BatchBookmarkSuggestion | null>(null);
+  const [batchSuggestions, setBatchSuggestions] = useState<BatchBookmarkSuggestion[] | null>(null);
+  const [skippedSuggestions, setSkippedSuggestions] = useState<string[]>([]);
   const [comparison, setComparison] = useState<ComparisonResult | null>(null);
   const [searchResults, setSearchResults] = useState<{ title: string; url: string; fileIndex: number; reason: string; filename: string; path: string }[]>([]);
   const [isMinimized, setIsMinimized] = useState(true);
@@ -40,41 +42,53 @@ export const AIAssistant: React.FC = () => {
   };
 
   const handleAnalyze = async () => {
-    if (!config || !url) return;
+    if (!config || !url.trim() || status === 'analyzing') return;
     if (files.length === 0) {
       alert(t('ai.connectGithub'));
       return;
     }
 
-    // Try to parse as JSON for batch import
-    try {
-      const trimmed = url.trim();
-      if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
-        const parsed = JSON.parse(trimmed);
-        if (Array.isArray(parsed) && parsed.length > 0 && (parsed[0] as any).file) {
-          setBatchSuggestions(parsed as any[]);
-          setStatus('confirming');
-          return;
-        }
-      }
-    } catch (e) {
-      // Not a valid batch JSON, continue to single URL analysis
-    }
-
+    setSuggestion(null);
+    setBatchSuggestions(null);
+    setSkippedSuggestions([]);
     setStatus('analyzing');
 
+    const inputUrl = getBookmarkUrl(url);
+    const inputLinks = inputUrl ? [] : parseBookmarkList(url);
+    const preview = (payload: unknown) => {
+      const parsed = parseBookmarkSuggestions(payload, inputLinks);
+      if (parsed.kind === 'batch') {
+        setBatchSuggestions(parsed.items);
+        setSkippedSuggestions(parsed.skipped);
+      } else {
+        const bookmarkUrl = inputUrl ?? parsed.item.url;
+        if (!bookmarkUrl || !files.some(file => file.filename === parsed.item.file)) {
+          throw new Error('Missing bookmark URL or target file');
+        }
+        setSuggestion({ ...parsed.item, url: bookmarkUrl });
+      }
+      setStatus('confirming');
+    };
+
     try {
+      if (!inputUrl && !inputLinks.length) {
+        preview(url);
+        return;
+      }
+
       const fileContext = files.map((f: FavoriteFile) => ({
         filename: f.filename,
         dirs: getAllDirPaths(f.tree)
       }));
 
       const prompt = `You are a professional bookmark organizer assistant.
-Analyze link: ${url}
-Categorize it into one of these files: ${files.map(f => f.filename).join(', ')}
-Within the file, find a directory or return "root".
-Context: ${JSON.stringify(fileContext, null, 2)}
-Return JSON: { "file": "filename", "dir": "dir title or root", "title": "page title", "reason": "why in ${t('ai.reasonLanguage')}" }`;
+Categorize each input bookmark using an existing filename and an exact directory path from the context, or use "root" for the directory.
+Context: ${JSON.stringify(fileContext)}
+Write reasons in ${t('ai.reasonLanguage')}.
+${inputLinks.length ? `Classify every item in this list: ${JSON.stringify(inputLinks)}
+Return a JSON object: { "items": [{ "id": 1, "file": "filename", "dir": "directory path or root", "title": "page title", "reason": "why" }] }.
+Include exactly one result per input and copy its numeric id unchanged. The original URLs will be retained by the application.` : `Analyze link: ${inputUrl}
+Return a JSON object: { "file": "filename", "dir": "directory path or root", "title": "page title", "reason": "why" }.`}`;
 
       const baseUrl = (config.openaiBaseUrl ?? 'https://api.openai.com/v1').replace(/\/+$/, '');
       const response = await fetch(`${baseUrl}/chat/completions`, {
@@ -87,11 +101,10 @@ Return JSON: { "file": "filename", "dir": "dir title or root", "title": "page ti
         })
       });
 
-      const data = await response.json();
-      const rawContent = data.choices[0].message.content ?? '{}';
-      setSuggestion(safeParseJSON(rawContent, null));
-      setStatus('confirming');
-    } catch (err) {
+      if (!response.ok) throw new Error(`AI request failed (${response.status})`);
+      preview(await response.json());
+    } catch {
+      toast.error(t('ai.organizeError'));
       setStatus('error');
     }
   };
@@ -208,56 +221,35 @@ Return JSON format:
   };
 
   const handleBatchConfirm = async () => {
-    if (!config || !batchSuggestions || !files.length) return;
+    if (!config || !batchSuggestions?.length || !files.length) return;
     setStatus('analyzing');
     try {
       const github = new GitHubService(config);
-      // Group items by file
-      const groups = batchSuggestions.reduce((acc, item) => {
-        if (!acc[item.file]) acc[item.file] = [];
-        acc[item.file].push(item);
-        return acc;
-      }, {} as Record<string, typeof batchSuggestions>);
+      const groups = new Map<string, BatchBookmarkSuggestion[]>();
+      for (const item of batchSuggestions) {
+        const group = groups.get(item.file);
+        if (group) group.push(item);
+        else groups.set(item.file, [item]);
+      }
 
-      let currentFiles = [...files];
+      const currentFiles = [...files];
 
-      for (const [filename, items] of Object.entries(groups)) {
-        let fileIndex = currentFiles.findIndex(f => f.filename === filename);
-        let targetFile: FavoriteFile;
-
-        if (fileIndex === -1) {
-          // Create file if it doesn't exist
-          targetFile = await github.createFile(filename);
-          // Wait a bit for GitHub to reflect the change
-          const freshFiles = await github.fetchFiles(true);
-          setFiles(freshFiles);
-          currentFiles = freshFiles;
-          fileIndex = currentFiles.findIndex(f => f.filename === filename);
-          targetFile = currentFiles[fileIndex];
-        } else {
-          targetFile = currentFiles[fileIndex];
-        }
+      for (const [filename, items] of groups) {
+        const fileIndex = currentFiles.findIndex(f => f.filename === filename);
+        const targetFile = currentFiles[fileIndex] ?? await github.createFile(filename);
 
         const { content: currentRaw, sha: latestSha } = await github.getFileRawContent(targetFile.path);
         let newRaw = currentRaw;
         
         for (const item of items) {
-          // If URL is missing, assume it's a GitHub repo from title
-          const itemUrl = item.url || (item.title.includes('/') && !item.title.includes(' ') ? `https://github.com/${item.title}` : item.title);
-          
-          // Ensure directory exists in markdown
-          const dirExists = new RegExp(`^((?:\\s*\\*+\\s*)+)\\[${item.dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\]\\(dir\\)`, 'm').test(newRaw);
-          
-          if (!dirExists && item.dir !== 'root') {
-            const suffix = newRaw.endsWith('\n') ? '' : '\n';
-            newRaw += `${suffix}* [${item.dir}](dir)\n`;
-          }
-          
-          newRaw = insertLinkToMarkdown(newRaw, item.dir, item.title, itemUrl, item.reason);
+          newRaw = ensureDirectoryPath(newRaw, item.dir);
+          newRaw = insertLinkToMarkdown(newRaw, item.dir, item.title, item.url, item.reason);
         }
 
         const newSha = await github.updateFile({ ...targetFile, sha: latestSha }, newRaw);
-        currentFiles[fileIndex] = { ...targetFile, content: newRaw, sha: newSha, tree: parseMarkdown(newRaw) };
+        const updatedFile = { ...targetFile, content: newRaw, sha: newSha, tree: parseMarkdown(newRaw) };
+        if (fileIndex === -1) currentFiles.push(updatedFile);
+        else currentFiles[fileIndex] = updatedFile;
       }
 
       setFiles(currentFiles, true);
@@ -279,7 +271,7 @@ Return JSON format:
       const targetFile = files[fileIndex];
       const github = new GitHubService(config);
       const { content: currentRaw, sha: latestSha } = await github.getFileRawContent(targetFile.path);
-      const updatedRaw = insertLinkToMarkdown(currentRaw, suggestion.dir, suggestion.title, url);
+      const updatedRaw = insertLinkToMarkdown(currentRaw, suggestion.dir, suggestion.title, suggestion.url);
       try {
         const newSha = await github.updateFile({ ...targetFile, sha: latestSha }, updatedRaw);
         const updatedFiles = [...files];
@@ -325,21 +317,26 @@ Return JSON format:
         {!isMinimized && (
           <AnimatePresence mode="wait">
             <motion.div key={mode + status} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
-              {status === 'confirming' && batchSuggestions ? (
+              {mode === 'organize' && status === 'confirming' && batchSuggestions ? (
                 <div className="space-y-4 text-xs">
                   <div className="bg-muted/50 p-3 rounded border border-dashed">
                     <p className="font-bold mb-1 text-primary">{t('ai.batchImport')}</p>
                     <p>{t('ai.batchCount', { count: batchSuggestions.length })}</p>
                     <div className="mt-2 max-h-32 overflow-y-auto space-y-1 opacity-70">
-                      {batchSuggestions.slice(0, 5).map((s, i) => (
-                        <div key={i} className="truncate">• {s.title} ({s.file})</div>
+                      {batchSuggestions.map((s, i) => (
+                        <div key={i} className="break-words">• {s.title} ({s.file} · {s.dir})</div>
                       ))}
-                      {batchSuggestions.length > 5 && <div>{t('ai.andMore', { count: batchSuggestions.length - 5 })}</div>}
                     </div>
+                    {skippedSuggestions.length > 0 && (
+                      <div className="mt-2 text-amber-700 dark:text-amber-300">
+                        <p>{t('ai.batchSkipped', { count: skippedSuggestions.length })}</p>
+                        <p className="max-h-16 overflow-y-auto break-words">{skippedSuggestions.join(', ')}</p>
+                      </div>
+                    )}
                   </div>
                   <div className="flex gap-2">
                     <button onClick={() => { setStatus('idle'); setBatchSuggestions(null); }} className="flex-1 py-1.5 border rounded">{t('common.cancel')}</button>
-                    <button onClick={handleBatchConfirm} className="flex-1 py-1.5 bg-primary text-primary-foreground rounded">{t('ai.confirm')}</button>
+                    <button onClick={handleBatchConfirm} disabled={!batchSuggestions.length} className="flex-1 py-1.5 bg-primary text-primary-foreground rounded disabled:opacity-50">{t('ai.confirm')}</button>
                   </div>
                 </div>
               ) : mode === 'organize' ? (
@@ -362,7 +359,7 @@ Return JSON format:
                   <div className="flex flex-col items-center py-4 text-green-600"><Check className="w-8 h-8 mb-2" /><span className="text-xs">{t('ai.success')}</span></div>
                 ) : (
                   <div className="relative">
-                    <input type="text" placeholder={t('ai.pasteUrl')} value={url} onChange={(e) => setUrl(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && handleAnalyze()} className="w-full pl-3 pr-10 py-2 bg-muted/50 border rounded text-sm outline-none" />
+                    <textarea rows={2} placeholder={t('ai.pasteUrl')} value={url} onChange={(e) => setUrl(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void handleAnalyze(); } }} className="w-full pl-3 pr-10 py-2 bg-muted/50 border rounded text-sm outline-none" />
                     <button onClick={handleAnalyze} className="absolute right-2 top-1.5 text-primary">{status === 'analyzing' ? <Loader2 className="animate-spin w-5 h-5" /> : <PlusCircle className="w-5 h-5" />}</button>
                   </div>
                 )
